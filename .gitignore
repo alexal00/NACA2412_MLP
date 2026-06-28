@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+
+# Generated data and outputs
+data/processed/*
+!data/processed/.gitkeep
+reports/figures/*
+!reports/figures/.gitkeep
+reports/models/*
+!reports/models/.gitkeep
+
+# Large generated model artifacts
+*.joblib
+*.pt
+*.pth
+*.pkl
+
+# Keep raw data only if the course requires versioning it.
+# Otherwise uncomment the next two lines after moving raw CSVs.
+# data/raw/*
+# !data/raw/.gitkeep

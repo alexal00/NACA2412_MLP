@@ -1,0 +1,9 @@
+numpy
+pandas
+matplotlib
+scikit-learn
+torch
+jupyter
+joblib
+tqdm
+pytest

@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cp-surrogate"
+version = "0.1.0"
+description = "Learning scaffold for a DNN surrogate model of airfoil surface pressure coefficients."
+requires-python = ">=3.10"
+
+[tool.setuptools.packages.find]
+where = ["src"]
