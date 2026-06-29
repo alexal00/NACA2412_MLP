@@ -23,7 +23,8 @@ data/processed/*
 reports/figures/*
 !reports/figures/.gitkeep
 reports/models/*
-!reports/models/.gitkeep
+!reports/models/.
+3 - DNN.pdf
 
 # Large generated model artifacts
 *.joblib
