@@ -10,9 +10,12 @@ import numpy as np
 import pandas as pd
 
 from cp_surrogate.aero import extract_naca4_code, naca4_coordinates
+from cp_surrogate.data import TARGET_COLUMNS
 from cp_surrogate.exploration import filter_cases
 
 CASE_COLUMNS = ["reynolds", "flap_deg", "alpha_deg"]
+CP_KINDS = ("inviscid", "viscous")
+SURFACES = ("lower", "upper")
 
 
 def _save_figure(fig: plt.Figure, output_path: str | Path | None) -> None:
@@ -27,6 +30,31 @@ def _as_1d(values) -> np.ndarray:
     if array.ndim == 2 and 1 in array.shape:
         return array.ravel()
     return array
+
+
+def _iter_cp_kinds(cp_kind: str) -> tuple[str, ...]:
+    if cp_kind == "both":
+        return CP_KINDS
+    if cp_kind not in CP_KINDS:
+        raise ValueError(f"cp_kind must be one of {(*CP_KINDS, 'both')}, got {cp_kind!r}.")
+    return (cp_kind,)
+
+
+def _cp_column(surface: str, cp_kind: str) -> str:
+    if surface not in SURFACES:
+        raise ValueError(f"surface must be one of {SURFACES}, got {surface!r}.")
+    if cp_kind not in CP_KINDS:
+        raise ValueError(f"cp_kind must be one of {CP_KINDS}, got {cp_kind!r}.")
+    return f"cp_{surface}_{cp_kind}"
+
+
+def _prediction_column(frame: pd.DataFrame, column: str) -> str:
+    pred_column = f"{column}_pred"
+    return pred_column if pred_column in frame.columns else column
+
+
+def _target_label(column: str) -> str:
+    return column.removeprefix("cp_").replace("_", " ")
 
 
 def _case_label(case_df: pd.DataFrame, *, include_coefficients: bool = True) -> str:
@@ -123,7 +151,7 @@ def plot_loss_curve(history, output_path=None):
     return fig, ax
 
 
-def plot_predicted_vs_true(y_true, y_pred, output_path=None):
+def plot_predicted_vs_true(y_true, y_pred, output_path=None, target_names=None):
     """Scatter predicted Cp values against true Cp values."""
 
     true = _as_1d(y_true)
@@ -135,6 +163,13 @@ def plot_predicted_vs_true(y_true, y_pred, output_path=None):
         true = true.reshape(-1, 1)
         pred = pred.reshape(-1, 1)
 
+    if target_names is None and true.shape[1] == len(TARGET_COLUMNS):
+        target_names = TARGET_COLUMNS
+    if target_names is None:
+        target_names = [f"Target {index + 1}" for index in range(true.shape[1])]
+    if len(target_names) != true.shape[1]:
+        raise ValueError("target_names must have one label per target column.")
+
     fig, axes = plt.subplots(1, true.shape[1], figsize=(5 * true.shape[1], 4), squeeze=False)
     for index, ax in enumerate(axes.ravel()):
         ax.scatter(true[:, index], pred[:, index], s=10, alpha=0.45)
@@ -145,24 +180,37 @@ def plot_predicted_vs_true(y_true, y_pred, output_path=None):
         ax.plot(limits, limits, color="black", linewidth=1)
         ax.set_xlabel("True Cp")
         ax.set_ylabel("Predicted Cp")
-        ax.set_title(f"Target {index + 1}")
+        ax.set_title(_target_label(target_names[index]))
         ax.grid(True, alpha=0.3)
     fig.tight_layout()
     _save_figure(fig, output_path)
     return fig, axes.ravel()
 
 
-def plot_cp_curve(case_df, prediction_df=None, output_path=None):
+def plot_cp_curve(case_df, prediction_df=None, output_path=None, *, cp_kind: str = "viscous"):
     """Plot true and optional predicted Cp curves for one or more cases."""
 
-    fig, ax = plot_cp_reynolds_evolution(case_df, output_path=None)
+    fig, ax = plot_cp_reynolds_evolution(case_df, output_path=None, cp_kind=cp_kind)
     if prediction_df is not None:
         pred = prediction_df.sort_values("x_percent")
         x = pred["x_percent"].to_numpy(dtype=float) / 100.0
-        intrados_column = "cp_intrados_pred" if "cp_intrados_pred" in pred else "cp_intrados"
-        extrados_column = "cp_extrados_pred" if "cp_extrados_pred" in pred else "cp_extrados"
-        ax.plot(x, pred[extrados_column], color="black", linestyle=":", label="predicted extrados")
-        ax.plot(x, pred[intrados_column], color="black", linestyle="-.", label="predicted intrados")
+        for kind in _iter_cp_kinds(cp_kind):
+            lower_column = _prediction_column(pred, _cp_column("lower", kind))
+            upper_column = _prediction_column(pred, _cp_column("upper", kind))
+            ax.plot(
+                x,
+                pred[upper_column],
+                color="black",
+                linestyle=":",
+                label=f"predicted upper {kind}",
+            )
+            ax.plot(
+                x,
+                pred[lower_column],
+                color="black",
+                linestyle="-.",
+                label=f"predicted lower {kind}",
+            )
         ax.legend(fontsize=8)
     _save_figure(fig, output_path)
     return fig, ax
@@ -180,16 +228,26 @@ def plot_cp_reynolds_evolution(
     show_airfoil: bool = True,
     colors: Iterable[str] | None = None,
     markers: Iterable[str] | None = None,
+    cp_kind: str = "both",
     figsize: tuple[float, float] = (10, 6),
     title: str | None = None,
     ax: plt.Axes | None = None,
     output_path: str | Path | None = None,
 ) -> tuple[plt.Figure, plt.Axes]:
-    """Plot Cp curves for selected Reynolds/flap/alpha cases with inverted Cp axis."""
+    """Plot lower/upper Cp curves for selected cases with inverted Cp axis."""
 
     filtered = filter_cases(df, reynolds=reynolds, flap_deg=flap_deg, alpha_deg=alpha_deg)
     if filtered.empty:
         raise ValueError("No pressure cases match the requested filters.")
+    cp_kinds = _iter_cp_kinds(cp_kind)
+    required_cp_columns = {
+        _cp_column(surface, kind)
+        for surface in SURFACES
+        for kind in cp_kinds
+    }
+    missing_cp_columns = sorted(required_cp_columns.difference(filtered.columns))
+    if missing_cp_columns:
+        raise ValueError(f"Missing Cp columns: {missing_cp_columns}")
 
     if ax is None:
         fig, ax = plt.subplots(figsize=figsize)
@@ -205,26 +263,31 @@ def plot_cp_reynolds_evolution(
         color = color_cycle[index % len(color_cycle)]
         marker = marker_cycle[index % len(marker_cycle)]
         label = _case_label(case)
-        ax.plot(
-            x,
-            case["cp_extrados"],
-            color=color,
-            linestyle="--",
-            marker=marker,
-            markevery=10,
-            linewidth=1.7,
-            label=f"{label} extrados",
-        )
-        ax.plot(
-            x,
-            case["cp_intrados"],
-            color=color,
-            linestyle="-",
-            marker=marker,
-            markevery=10,
-            linewidth=1.7,
-            label=f"{label} intrados",
-        )
+        for kind in cp_kinds:
+            suffix = f" {kind}"
+            alpha = 0.68 if kind == "inviscid" and len(cp_kinds) > 1 else 1.0
+            ax.plot(
+                x,
+                case[_cp_column("upper", kind)],
+                color=color,
+                linestyle="--",
+                marker=marker,
+                markevery=10,
+                linewidth=1.7,
+                alpha=alpha,
+                label=f"{label} upper{suffix}",
+            )
+            ax.plot(
+                x,
+                case[_cp_column("lower", kind)],
+                color=color,
+                linestyle="-",
+                marker=marker,
+                markevery=10,
+                linewidth=1.7,
+                alpha=alpha,
+                label=f"{label} lower{suffix}",
+            )
 
     first_case = filtered.iloc[0]
     inferred_naca = naca_code or extract_naca4_code(
@@ -246,7 +309,7 @@ def plot_cp_reynolds_evolution(
     ax.grid(True, alpha=0.28)
     if title is None:
         title = (
-            "Cp evolution "
+            f"Cp evolution ({cp_kind}) "
             f"(Re={_line_value(reynolds)}, alpha={_line_value(alpha_deg)} deg, "
             f"delta={_line_value(flap_deg)} deg)"
         )
@@ -314,27 +377,34 @@ def plot_aero_coefficients_evolution(
     return fig, axes_array
 
 
-def plot_residuals(df_with_predictions, output_path=None):
-    """Plot residuals against x_percent for intrados and extrados predictions."""
+def plot_residuals(df_with_predictions, output_path=None, target_columns=None):
+    """Plot residuals against x_percent for Cp target predictions."""
 
-    required_columns = {
-        "x_percent",
-        "cp_intrados",
-        "cp_extrados",
-        "cp_intrados_pred",
-        "cp_extrados_pred",
-    }
+    target_columns = list(TARGET_COLUMNS if target_columns is None else target_columns)
+    required_columns = {"x_percent"}
+    for column in target_columns:
+        required_columns.add(column)
+        required_columns.add(f"{column}_pred")
     missing_columns = sorted(required_columns.difference(df_with_predictions.columns))
     if missing_columns:
         raise ValueError(f"df_with_predictions is missing columns: {missing_columns}")
 
     frame = df_with_predictions.copy()
-    frame["intrados_residual"] = frame["cp_intrados"] - frame["cp_intrados_pred"]
-    frame["extrados_residual"] = frame["cp_extrados"] - frame["cp_extrados_pred"]
+    residual_columns = []
+    for column in target_columns:
+        residual_column = f"{column}_residual"
+        frame[residual_column] = frame[column] - frame[f"{column}_pred"]
+        residual_columns.append(residual_column)
 
     fig, ax = plt.subplots(figsize=(8, 4))
-    ax.scatter(frame["x_percent"], frame["extrados_residual"], s=12, alpha=0.45, label="extrados")
-    ax.scatter(frame["x_percent"], frame["intrados_residual"], s=12, alpha=0.45, label="intrados")
+    for column, residual_column in zip(target_columns, residual_columns, strict=True):
+        ax.scatter(
+            frame["x_percent"],
+            frame[residual_column],
+            s=12,
+            alpha=0.45,
+            label=_target_label(column),
+        )
     ax.axhline(0.0, color="black", linewidth=1)
     ax.set_xlabel("x/c [%]")
     ax.set_ylabel("Cp residual")

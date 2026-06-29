@@ -6,6 +6,8 @@ from collections.abc import Iterable
 import numpy as np
 import pandas as pd
 
+from cp_surrogate.data import TARGET_COLUMNS
+
 CASE_COLUMNS = ["reynolds", "flap_deg", "alpha_deg"]
 GLOBAL_COEFFICIENTS = ["cl", "cd", "cm"]
 
@@ -53,8 +55,9 @@ def case_table(df: pd.DataFrame, *, include_cp_stats: bool = True) -> pd.DataFra
     if include_cp_stats:
         aggregations.update(
             {
-                "cp_intrados": ["min", "max", "mean"],
-                "cp_extrados": ["min", "max", "mean"],
+                column: ["min", "max", "mean"]
+                for column in TARGET_COLUMNS
+                if column in df.columns
             }
         )
 
