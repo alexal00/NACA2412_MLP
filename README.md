@@ -9,10 +9,12 @@ This repository is a learning scaffold for building a pressure-coefficient surro
 
 The target outputs are:
 
-- `cp_intrados`: lower-surface pressure coefficient
-- `cp_extrados`: upper-surface pressure coefficient
+- `cp_lower_inviscid`: lower-surface inviscid pressure coefficient, from XFLR5 `Cpi`
+- `cp_lower_viscous`: lower-surface viscous pressure coefficient, from XFLR5 `Cpv`
+- `cp_upper_inviscid`: upper-surface inviscid pressure coefficient, from XFLR5 `Cpi`
+- `cp_upper_viscous`: upper-surface viscous pressure coefficient, from XFLR5 `Cpv`
 
-The pressure point convention follows the provided XFLR5 files: points are sampled along the airfoil surface using a chord-fraction style coordinate, with approximately 1 percent `x/c` increments. Use `x_percent` in the range `0` to `100`.
+The pressure point convention follows the provided XFLR5 files: Cp rows start at the trailing edge on the upper surface, move to the leading edge, then continue on the lower surface from leading edge back to trailing edge. The processed dataset pairs lower and upper values at the same chordwise station, with `x_percent=0` at the leading edge and `x_percent=100` at the trailing edge.
 
 ## Learning Objectives
 
@@ -23,7 +25,7 @@ By the end of the project, the student should be able to:
 3. Parse XFLR5 pressure files into a machine-learning table.
 4. Build case-based train, validation, and test splits.
 5. Train baseline regression models.
-6. Implement and train a PyTorch MLP/DNN for two-output regression.
+6. Implement and train a PyTorch MLP/DNN for four-output regression.
 7. Track loss curves and regression metrics.
 8. Compare predictions against original pressure curves.
 9. Save a trained model and use it for inference.
@@ -57,7 +59,7 @@ The existing `XFLR5data/` folder is kept as the legacy starting point. During th
 Answer these in your notebook before training anything:
 
 - What are the four input features?
-- What are the two output targets?
+- What are the four output targets?
 - What is the physical meaning of intrados and extrados?
 - Why is pressure plotted with an inverted y-axis in aerodynamics?
 - Why can extrapolation above stall be unreliable?
@@ -73,7 +75,7 @@ Inputs:
 reynolds, alpha_deg, flap_deg, x_percent
 
 Targets:
-cp_intrados, cp_extrados
+cp_lower_inviscid, cp_lower_viscous, cp_upper_inviscid, cp_upper_viscous
 ```
 
 ## Milestone 1: Create The Git Repository
@@ -175,10 +177,14 @@ Each file contains multiple angle-of-attack blocks. For each block, extract:
 - aerodynamic totals such as `cd`, `cl`, `cm`
 - `point_index`
 - `x_percent`
-- `cp_intrados`
-- `cp_extrados`
+- `cp_lower_inviscid`
+- `cp_lower_viscous`
+- `cp_upper_inviscid`
+- `cp_upper_viscous`
 
-Important: calculate `x_percent` from `point_index`. If a pressure block has `N` points, use:
+Important: split the XFLR5 pressure rows before calculating `x_percent`. The first part of each pressure block is the upper surface from trailing edge to leading edge; the second part is the lower surface from leading edge to trailing edge. The provided files usually share the leading-edge point, so raw blocks with 101 or 103 rows become 51 or 52 paired chordwise points.
+
+After pairing surfaces, calculate `x_percent` from the paired `point_index`. If a paired pressure block has `N` points, use:
 
 ```text
 x_percent = 100 * point_index / (N - 1)
@@ -207,7 +213,7 @@ Include:
 - Number of Reynolds values, flap values, and angle-of-attack cases.
 - Min and max of each input and target.
 - Example Cp curves for several cases.
-- Plots for `cp_intrados` and `cp_extrados` against `x_percent`.
+- Plots for lower and upper Cp against `x_percent`, distinguishing inviscid and viscous values.
 - Inverted y-axis for Cp plots.
 
 Suggested plots:
@@ -266,7 +272,7 @@ reynolds, alpha_deg, flap_deg, x_percent
 Targets:
 
 ```text
-cp_intrados, cp_extrados
+cp_lower_inviscid, cp_lower_viscous, cp_upper_inviscid, cp_upper_viscous
 ```
 
 Use feature scaling for linear models and neural networks. Random forests do not require scaling, but keeping a consistent pipeline is useful.
@@ -277,7 +283,7 @@ Required metrics:
 - RMSE
 - R2
 - Maximum absolute error
-- Per-target metrics for `cp_intrados` and `cp_extrados`
+- Per-target metrics for all lower/upper inviscid/viscous Cp targets
 - Case-level RMSE grouped by `(reynolds, alpha_deg, flap_deg)`
 
 Note: classification log-loss is not appropriate here because this is a regression problem. What you should log is the training loss value over epochs, usually MSE or RMSE.
@@ -359,8 +365,7 @@ git commit -m "Compare DNN hyperparameters"
 Final required plots:
 
 - Training and validation loss vs epoch.
-- Predicted vs true scatter for `cp_intrados`.
-- Predicted vs true scatter for `cp_extrados`.
+- Predicted vs true scatter for each Cp target.
 - Residuals vs `x_percent`.
 - Residuals vs predicted value.
 - Predicted Cp curves with inverted y-axis.
@@ -451,7 +456,7 @@ The project is complete when:
 - Splits are case-based.
 - Linear regression, random forest, and DNN results are compared.
 - The final model is a PyTorch neural network.
-- The model predicts both `cp_intrados` and `cp_extrados`.
+- The model predicts lower and upper Cp for both inviscid and viscous XFLR5 values.
 - Loss curves and regression metrics are reported.
 - Predicted and true Cp curves are plotted with inverted y-axis.
 - A saved model can be loaded for inference.

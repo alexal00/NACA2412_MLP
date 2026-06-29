@@ -1,10 +1,4 @@
-"""Data loading and parsing scaffolds.
-
-Student task:
-1. Read all Re_*.csv files from data/raw.
-2. Extract Reynolds, flap angle, alpha blocks, aerodynamic totals, and Cp values.
-3. Build one tabular dataset with features and targets.
-"""
+"""Data loading and parsing helpers for XFLR5 pressure exports."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,7 +7,12 @@ import re
 import pandas as pd
 
 FEATURE_COLUMNS = ["reynolds", "alpha_deg", "flap_deg", "x_percent"]
-TARGET_COLUMNS = ["cp_intrados", "cp_extrados"]
+TARGET_COLUMNS = [
+    "cp_lower_inviscid",
+    "cp_lower_viscous",
+    "cp_upper_inviscid",
+    "cp_upper_viscous",
+]
 CASE_COLUMNS = ["reynolds", "alpha_deg", "flap_deg"]
 FILE_PATTERN = re.compile(
     r"^Re_(?P<re_million>\d+(?:\.\d+)?)_(?P<flap_deg>-?\d+(?:\.\d+)?)\.csv$"
@@ -35,10 +34,71 @@ def parse_numeric_row(line: str, expected_items: int) -> list[float] | None:
     except ValueError:
         return None
 
+
+def _paired_surface_records(
+    cp_rows: list[tuple[float, float]],
+    *,
+    source_file: str,
+    alpha_deg: float,
+) -> list[dict[str, float | int | bool]]:
+    """Pair XFLR5 lower/upper surface rows into chordwise pressure records.
+
+    XFLR5 writes Cp rows around the airfoil surface: upper surface from trailing
+    edge to leading edge, then lower surface from leading edge to trailing edge.
+    Most provided files contain a single shared leading-edge row, so odd-length
+    blocks are split as ``upper + lower - shared_le``.
+    """
+
+    raw_points = len(cp_rows)
+    if raw_points < 3:
+        raise ValueError(
+            f"Bloque Cpi/Cpv demasiado corto en {source_file}, alpha={alpha_deg:g}: "
+            f"{raw_points} puntos"
+        )
+
+    leading_edge_shared = bool(raw_points % 2)
+    if leading_edge_shared:
+        points_per_surface = (raw_points + 1) // 2
+        upper_start_index = points_per_surface - 1
+    else:
+        points_per_surface = raw_points // 2
+        upper_start_index = points_per_surface
+
+    if raw_points - upper_start_index != points_per_surface:
+        raise ValueError(
+            f"No se pueden emparejar las superficies en {source_file}, "
+            f"alpha={alpha_deg:g}: {raw_points} puntos Cpi/Cpv"
+        )
+
+    denominator = points_per_surface - 1 if points_per_surface > 1 else 1
+    records: list[dict[str, float | int | bool]] = []
+    for point_index in range(points_per_surface):
+        upper_raw_point_index = points_per_surface - 1 - point_index
+        lower_raw_point_index = upper_start_index + point_index
+        lower_cpi, lower_cpv = cp_rows[lower_raw_point_index]
+        upper_cpi, upper_cpv = cp_rows[upper_raw_point_index]
+        records.append(
+            {
+                "point_index": point_index,
+                "lower_raw_point_index": lower_raw_point_index,
+                "upper_raw_point_index": upper_raw_point_index,
+                "raw_points_in_block": raw_points,
+                "points_in_block": points_per_surface,
+                "leading_edge_shared": leading_edge_shared,
+                "x_percent": 100.0 * point_index / denominator,
+                "cp_lower_inviscid": lower_cpi,
+                "cp_lower_viscous": lower_cpv,
+                "cp_upper_inviscid": upper_cpi,
+                "cp_upper_viscous": upper_cpv,
+            }
+        )
+    return records
+
+
 def parse_xflr5_file(file_path: Path):
     """Parse one XFLR5 pressure CSV file.
 
-    Return a dataframe with one row per surface pressure point.
+    Return a dataframe with one row per chordwise pressure point.
 
     Required output columns:
     - reynolds
@@ -46,8 +106,10 @@ def parse_xflr5_file(file_path: Path):
     - flap_deg
     - point_index
     - x_percent
-    - cp_intrados
-    - cp_extrados
+    - cp_lower_inviscid
+    - cp_lower_viscous
+    - cp_upper_inviscid
+    - cp_upper_viscous
     - cl
     - cd
     - cm
@@ -103,7 +165,7 @@ def parse_xflr5_file(file_path: Path):
                 f"Cabecera de presiones no encontrada en {file_path.name} cerca de la línea {data_header_index + 1}"
             )
 
-        point_index = 0
+        cp_rows: list[tuple[float, float]] = []
         j = data_header_index + 1
         while j < len(lines):
             raw_line = lines[j].strip()
@@ -118,44 +180,44 @@ def parse_xflr5_file(file_path: Path):
                     f"Fila Cpi/Cpv no válida en {file_path.name} cerca de la línea {j + 1}: {lines[j]!r}"
                 )
 
-            cp_intrados, cp_extrados = cp_values
+            cp_rows.append((cp_values[0], cp_values[1]))
+            j += 1
+
+        base_record = {
+            "source_file": file_meta.source_file,
+            "airfoil_name": airfoil_name,
+            "reynolds_million": file_meta.reynolds_million,
+            "reynolds": reynolds,
+            "mach": mach,
+            "ncrit": ncrit,
+            "flap_deg": file_meta.flap_deg,
+            "alpha_deg": alpha_deg,
+            "cd": cd,
+            "cl": cl,
+            "cm": cm,
+            "xtr1": xtr1,
+            "xtr2": xtr2,
+            "tehmom": tehmom,
+            "cpmn": cpmn,
+        }
+        for pressure_record in _paired_surface_records(
+            cp_rows,
+            source_file=file_meta.source_file,
+            alpha_deg=alpha_deg,
+        ):
             records.append(
                 {
-                    "source_file": file_meta.source_file,
-                    "airfoil_name": airfoil_name,
-                    "reynolds_million": file_meta.reynolds_million,
-                    "reynolds": reynolds,
-                    "mach": mach,
-                    "ncrit": ncrit,
-                    "flap_deg": file_meta.flap_deg,
-                    "alpha_deg": alpha_deg,
-                    "cd": cd,
-                    "cl": cl,
-                    "cm": cm,
-                    "xtr1": xtr1,
-                    "xtr2": xtr2,
-                    "tehmom": tehmom,
-                    "cpmn": cpmn,
-                    "point_index": point_index,
-                    "cp_intrados": cp_intrados,
-                    "cp_extrados": cp_extrados,
+                    **base_record,
+                    **pressure_record,
                 }
             )
-            point_index += 1
-            j += 1
 
         i = j + 1
 
     if not records:
         raise ValueError(f"No se han encontrado datos en {file_path.name}")
 
-    df = pd.DataFrame.from_records(records)
-    df["points_in_block"] = df.groupby(
-        ["source_file", "alpha_deg"], sort=False
-    )["point_index"].transform("count")
-    denominator = (df["points_in_block"] - 1).where(df["points_in_block"] > 1, 1)
-    df["x_percent"] = 100.0 * df["point_index"] / denominator
-    return df
+    return pd.DataFrame.from_records(records)
 
 
 def build_pressure_dataframe(raw_dir: Path):
@@ -176,6 +238,6 @@ def build_pressure_dataframe(raw_dir: Path):
 
 def save_processed_dataset(df, output_path: Path) -> None:
     """Save the processed dataset as CSV or parquet."""
-    df.to_csv(output_path.with_suffix(".csv"), index=False)
-    return print(f"Data saved to:{output_path.name}")
-    #raise NotImplementedError("Choose CSV first; parquet is optional.")
+    csv_path = output_path.with_suffix(".csv")
+    df.to_csv(csv_path, index=False)
+    print(f"Data saved to: {csv_path.name}")

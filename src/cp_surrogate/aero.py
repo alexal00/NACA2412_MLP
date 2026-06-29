@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 CASE_COLUMNS = ["reynolds", "flap_deg", "alpha_deg"]
+CP_KINDS = ("inviscid", "viscous")
 _NACA4_PATTERN = re.compile(r"NACA\s*([0-9]{4})", re.IGNORECASE)
 
 
@@ -166,6 +167,7 @@ def naca4_coordinates(
 def integrate_pressure_coefficients(
     case_df: pd.DataFrame,
     *,
+    cp_kind: str = "viscous",
     naca_code: str | None = None,
     chord: float = 1.0,
     flap_hinge: float = 0.75,
@@ -174,13 +176,21 @@ def integrate_pressure_coefficients(
 ) -> dict[str, float]:
     """Integrate one pressure case into approximate CL, pressure CD, and CM.
 
-    The processed XFLR5 data stores Cp values against ``x_percent`` rather than
+    ``cp_kind`` selects the XFLR5 pressure model to integrate: ``"inviscid"``
+    uses Cpi-derived columns and ``"viscous"`` uses Cpv-derived columns. The
+    processed XFLR5 data stores Cp values against ``x_percent`` rather than
     exported surface coordinates, so ``*_cp`` outputs are reconstructed
-    approximations. If global XFLR5 coefficients are present in ``case_df``, they
-    are returned as ``cl_xflr5``, ``cd_xflr5``, and ``cm_xflr5`` for comparison.
+    approximations. If global XFLR5 coefficients are present in ``case_df``,
+    they are returned as ``cl_xflr5``, ``cd_xflr5``, and ``cm_xflr5`` for
+    comparison.
     """
 
-    required_columns = {"x_percent", "cp_intrados", "cp_extrados", *CASE_COLUMNS}
+    if cp_kind not in CP_KINDS:
+        raise ValueError(f"cp_kind must be one of {CP_KINDS}, got {cp_kind!r}.")
+
+    lower_cp_column = f"cp_lower_{cp_kind}"
+    upper_cp_column = f"cp_upper_{cp_kind}"
+    required_columns = {"x_percent", lower_cp_column, upper_cp_column, *CASE_COLUMNS}
     missing_columns = sorted(required_columns.difference(case_df.columns))
     if missing_columns:
         raise ValueError(f"case_df is missing columns: {missing_columns}")
@@ -204,8 +214,8 @@ def integrate_pressure_coefficients(
         else float(flap_deflection_deg)
     )
     x_over_c = frame["x_percent"].to_numpy(dtype=float) / 100.0
-    cp_lower = frame["cp_intrados"].to_numpy(dtype=float)
-    cp_upper = frame["cp_extrados"].to_numpy(dtype=float)
+    cp_lower = frame[lower_cp_column].to_numpy(dtype=float)
+    cp_upper = frame[upper_cp_column].to_numpy(dtype=float)
 
     geometry = naca4_coordinates(
         naca_code,
@@ -231,6 +241,7 @@ def integrate_pressure_coefficients(
         "reynolds": float(frame["reynolds"].iloc[0]),
         "alpha_deg": alpha_deg,
         "flap_deg": float(frame["flap_deg"].iloc[0]),
+        "cp_kind": cp_kind,
         "cn_cp": cn,
         "ca_cp": ca,
         "cl_cp": float(cl),
@@ -247,6 +258,7 @@ def integrate_pressure_coefficients(
 def integrate_pressure_cases(
     df: pd.DataFrame,
     *,
+    cp_kind: str = "viscous",
     naca_code: str | None = None,
     chord: float = 1.0,
     flap_hinge: float = 0.75,
@@ -256,6 +268,7 @@ def integrate_pressure_cases(
     records = [
         integrate_pressure_coefficients(
             case_df,
+            cp_kind=cp_kind,
             naca_code=naca_code,
             chord=chord,
             flap_hinge=flap_hinge,
