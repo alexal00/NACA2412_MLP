@@ -383,6 +383,33 @@ def build_keras_linear_regression(
     return model
 
 
+def _import_sklearn_for_linear():
+    try:
+        from sklearn.linear_model import Ridge
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        return Pipeline, Ridge, StandardScaler
+    except ImportError as exc:
+        raise ImportError("Install scikit-learn to build linear models.") from exc
+
+
+def make_sklearn_linear_regression_pipeline(
+    *,
+    alpha: float = 1e-4,
+    normalize: bool = True,
+):
+    """Build a scikit-learn linear Ridge regression pipeline without fitting it."""
+
+    Pipeline, Ridge, StandardScaler = _import_sklearn_for_linear()
+    return Pipeline(
+        steps=[
+            ("scaler", StandardScaler() if normalize else "passthrough"),
+            ("regressor", Ridge(alpha=alpha)),
+        ]
+    )
+
+
 def _import_sklearn_for_polynomial():
     try:
         from sklearn.linear_model import Ridge
@@ -451,6 +478,7 @@ __all__ = [
     "LinearCpInterpolator",
     "ROW_FEATURE_COLUMNS",
     "feature_target_arrays",
+    "make_sklearn_linear_regression_pipeline",
     "make_polynomial_regression_pipeline",
     "make_random_forest_regressor",
 ]

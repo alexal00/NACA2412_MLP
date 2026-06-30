@@ -20,6 +20,7 @@ if str(SRC_DIR) not in sys.path:
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import GridSearchCV
 from sklearn.preprocessing import StandardScaler
@@ -31,6 +32,7 @@ from cp_surrogate.models import (
     feature_target_arrays,
     make_polynomial_regression_pipeline,
     make_random_forest_regressor,
+    make_sklearn_linear_regression_pipeline,
 )
 from cp_surrogate.paths import MODELS_DIR, PROCESSED_DATA_DIR, REPORTS_DIR
 from cp_surrogate.split import case_based_split
@@ -56,6 +58,9 @@ class BaselineRunConfig:
     keras_learning_rates: tuple[float, ...] = (1e-2,)
     keras_l2_values: tuple[float, ...] = (0.0, 1e-6, 1e-4, 1e-2)
     keras_normalize_options: tuple[bool, ...] = (True, False)
+    sklearn_linear_alphas: tuple[float, ...] = (1e-6, 1e-4, 1e-2, 1.0, 10.0)
+    sklearn_linear_normalize_options: tuple[bool, ...] = (True, False)
+    sklearn_linear_cv: int = 3
     polynomial_degrees: tuple[int, ...] = (1, 2, 3)
     polynomial_alphas: tuple[float, ...] = (0.0, 1e-6, 1e-4, 1e-2, 1.0)
     polynomial_normalize_options: tuple[bool, ...] = (True, False)
@@ -64,6 +69,7 @@ class BaselineRunConfig:
     forest_max_depth_options: tuple[int | None, ...] = (None, 20)
     forest_min_samples_leaf_options: tuple[int, ...] = (1, 3)
     forest_cv: int = 3
+    feature_importance_repeats: int = 3
     sample_case: tuple[float, float, float] | None = (500_000.0, 0.0, 5.0)
     interpolation_query: tuple[float, float, float, float] = (350_000.0, 11.0, 3.0, 50.0)
 
@@ -86,6 +92,9 @@ class BaselineRunConfig:
             keras_patience=5,
             keras_l2_values=(0.0, 1e-4),
             keras_normalize_options=(True,),
+            sklearn_linear_alphas=(1e-4, 1e-2),
+            sklearn_linear_normalize_options=(True,),
+            sklearn_linear_cv=2,
             polynomial_alphas=(1e-4, 1e-2),
             polynomial_normalize_options=(True,),
             polynomial_cv=2,
@@ -93,6 +102,7 @@ class BaselineRunConfig:
             forest_max_depth_options=(16, None),
             forest_min_samples_leaf_options=(1, 3),
             forest_cv=2,
+            feature_importance_repeats=2,
         )
 
 
@@ -105,6 +115,8 @@ class BaselineRunResult:
     target_metrics: pd.DataFrame
     case_metrics: pd.DataFrame
     search_results: pd.DataFrame
+    linear_coefficients: pd.DataFrame
+    feature_relevance: pd.DataFrame
     sample_case_predictions: pd.DataFrame
     interpolation_sample: pd.DataFrame
     artifact_paths: dict[str, Path] = field(default_factory=dict)
@@ -247,6 +259,140 @@ def evaluate_model(
     )
 
 
+def linear_coefficient_table(model: Any, X_reference: np.ndarray) -> pd.DataFrame:
+    """Return raw and standardized scikit-linear coefficients per target."""
+
+    if not hasattr(model, "named_steps") or "regressor" not in model.named_steps:
+        raise TypeError("Expected a fitted scikit-learn pipeline with a regressor step.")
+    regressor = model.named_steps["regressor"]
+    coefficients = np.asarray(regressor.coef_, dtype=float)
+    if coefficients.ndim == 1:
+        coefficients = coefficients.reshape(1, -1)
+
+    scaler = model.named_steps.get("scaler", "passthrough")
+    if scaler == "passthrough":
+        feature_scale = np.std(X_reference, axis=0, ddof=0)
+        standardized_coefficients = coefficients * feature_scale
+        coefficient_space = "raw_input"
+    else:
+        standardized_coefficients = coefficients
+        coefficient_space = "standardized_input"
+
+    rows = []
+    for target_index, target_name in enumerate(TARGET_COLUMNS):
+        for feature_index, feature_name in enumerate(FEATURE_COLUMNS):
+            standardized_value = float(standardized_coefficients[target_index, feature_index])
+            rows.append(
+                {
+                    "target": target_name,
+                    "feature": feature_name,
+                    "coefficient": float(coefficients[target_index, feature_index]),
+                    "standardized_coefficient": standardized_value,
+                    "abs_standardized_coefficient": abs(standardized_value),
+                    "coefficient_space": coefficient_space,
+                }
+            )
+
+    table = pd.DataFrame(rows)
+    aggregate = (
+        table.groupby("feature", as_index=False)["abs_standardized_coefficient"]
+        .mean()
+        .rename(columns={"abs_standardized_coefficient": "mean_abs_standardized_coefficient"})
+        .sort_values("mean_abs_standardized_coefficient", ascending=False, ignore_index=True)
+    )
+    total = aggregate["mean_abs_standardized_coefficient"].sum()
+    aggregate["relative_importance"] = (
+        aggregate["mean_abs_standardized_coefficient"] / total if total else 0.0
+    )
+    aggregate["rank"] = np.arange(1, len(aggregate) + 1)
+    aggregate.insert(0, "target", "mean_abs_all_targets")
+    aggregate["coefficient"] = np.nan
+    aggregate["standardized_coefficient"] = np.nan
+    aggregate["abs_standardized_coefficient"] = aggregate[
+        "mean_abs_standardized_coefficient"
+    ]
+    aggregate["coefficient_space"] = coefficient_space
+    aggregate = aggregate[
+        [
+            "target",
+            "feature",
+            "coefficient",
+            "standardized_coefficient",
+            "abs_standardized_coefficient",
+            "mean_abs_standardized_coefficient",
+            "relative_importance",
+            "rank",
+            "coefficient_space",
+        ]
+    ]
+    table["mean_abs_standardized_coefficient"] = np.nan
+    table["relative_importance"] = np.nan
+    table["rank"] = np.nan
+    return pd.concat([aggregate, table], ignore_index=True, sort=False)
+
+
+def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(y_true - y_pred))))
+
+
+def permutation_feature_relevance(
+    models: dict[str, Any],
+    test_df: pd.DataFrame,
+    config: BaselineRunConfig,
+) -> pd.DataFrame:
+    """Estimate feature relevance by shuffling one feature at a time."""
+
+    eval_df = _sample_rows(
+        test_df,
+        config.max_eval_rows,
+        random_state=config.random_state + 100,
+    )
+    X_base, y_true = feature_target_arrays(eval_df)
+    rows = []
+    rng = np.random.default_rng(config.random_state)
+    for model_name, model in models.items():
+        if isinstance(model, LinearCpInterpolator):
+            baseline_prediction = _predict_model(model, eval_df[FEATURE_COLUMNS])
+        else:
+            baseline_prediction = _predict_model(model, X_base)
+        baseline_rmse = _rmse(y_true, baseline_prediction)
+
+        for feature_name in FEATURE_COLUMNS:
+            shuffled_rmses = []
+            for _ in range(config.feature_importance_repeats):
+                shuffled_df = eval_df.copy()
+                shuffled_df[feature_name] = rng.permutation(shuffled_df[feature_name].to_numpy())
+                X_shuffled, _ = feature_target_arrays(shuffled_df)
+                if isinstance(model, LinearCpInterpolator):
+                    shuffled_prediction = _predict_model(model, shuffled_df[FEATURE_COLUMNS])
+                else:
+                    shuffled_prediction = _predict_model(model, X_shuffled)
+                shuffled_rmses.append(_rmse(y_true, shuffled_prediction))
+
+            mean_shuffled_rmse = float(np.mean(shuffled_rmses))
+            rows.append(
+                {
+                    "model": model_name,
+                    "feature": feature_name,
+                    "baseline_rmse": baseline_rmse,
+                    "permuted_rmse": mean_shuffled_rmse,
+                    "rmse_increase": mean_shuffled_rmse - baseline_rmse,
+                    "relative_rmse_increase": (
+                        (mean_shuffled_rmse - baseline_rmse) / baseline_rmse
+                        if baseline_rmse
+                        else np.nan
+                    ),
+                    "rmse_std": float(np.std(shuffled_rmses, ddof=0)),
+                    "n_repeats": config.feature_importance_repeats,
+                }
+            )
+    return pd.DataFrame(rows).sort_values(
+        ["model", "rmse_increase"],
+        ascending=[True, False],
+        ignore_index=True,
+    )
+
+
 def train_keras_linear_regression(
     X_train: np.ndarray,
     y_train: np.ndarray,
@@ -323,6 +469,48 @@ def train_keras_linear_regression(
         "history": best_history,
     }
     return best_model, pd.DataFrame(rows).sort_values("score", ignore_index=True)
+
+
+def train_sklearn_linear_regression(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    config: BaselineRunConfig,
+) -> tuple[Any, pd.DataFrame]:
+    """Train scikit-learn linear baselines with grid search."""
+
+    estimator = make_sklearn_linear_regression_pipeline(alpha=1e-4, normalize=True)
+    scaler_options = [
+        StandardScaler() if normalize else "passthrough"
+        for normalize in config.sklearn_linear_normalize_options
+    ]
+    param_grid = [
+        {
+            "scaler": scaler_options,
+            "regressor": [LinearRegression()],
+        },
+        {
+            "scaler": scaler_options,
+            "regressor": [Ridge()],
+            "regressor__alpha": list(config.sklearn_linear_alphas),
+        },
+    ]
+    search = GridSearchCV(
+        estimator,
+        param_grid=param_grid,
+        cv=_effective_cv(config.sklearn_linear_cv, len(X_train)),
+        scoring="neg_root_mean_squared_error",
+        n_jobs=1,
+        refit=True,
+    )
+    search.fit(X_train, y_train)
+    search.best_estimator_.baseline_metadata_ = {
+        "model_type": "sklearn_linear",
+        "best_params": search.best_params_,
+        "best_score": search.best_score_,
+    }
+    rows = pd.DataFrame(search.cv_results_).sort_values("rank_test_score")
+    rows.insert(0, "model", "sklearn_linear")
+    return search.best_estimator_, rows
 
 
 def train_polynomial_regression(
@@ -521,6 +709,8 @@ def _save_outputs(
         "target_metrics": output_dir / "baseline_target_metrics.csv",
         "case_metrics": output_dir / "baseline_case_metrics.csv",
         "search_results": output_dir / "baseline_search_results.csv",
+        "linear_coefficients": output_dir / "sklearn_linear_coefficients.csv",
+        "feature_relevance": output_dir / "linear_vs_interpolator_feature_relevance.csv",
         "sample_case_predictions": output_dir / "sample_case_predictions.csv",
         "interpolation_sample": output_dir / "interpolation_sample_prediction.csv",
         "sample_case_plot": REPORTS_DIR / "figures" / "baseline_sample_case_comparison.png",
@@ -530,6 +720,8 @@ def _save_outputs(
     result.target_metrics.to_csv(artifact_paths["target_metrics"], index=False)
     result.case_metrics.to_csv(artifact_paths["case_metrics"], index=False)
     result.search_results.to_csv(artifact_paths["search_results"], index=False)
+    result.linear_coefficients.to_csv(artifact_paths["linear_coefficients"], index=False)
+    result.feature_relevance.to_csv(artifact_paths["feature_relevance"], index=False)
     result.sample_case_predictions.to_csv(artifact_paths["sample_case_predictions"], index=False)
     result.interpolation_sample.to_csv(artifact_paths["interpolation_sample"], index=False)
     _plot_sample_case(result.sample_case_predictions, artifact_paths["sample_case_plot"])
@@ -575,12 +767,18 @@ def run_baseline_training(config: BaselineRunConfig | None = None) -> BaselineRu
         y_val,
         config,
     )
+    sklearn_linear, sklearn_linear_search = train_sklearn_linear_regression(
+        X_train,
+        y_train,
+        config,
+    )
     polynomial, polynomial_search = train_polynomial_regression(X_train, y_train, config)
     random_forest, forest_search = train_random_forest(X_train, y_train, config)
 
     models = {
         "interpolator": interpolator,
         "keras_linear": keras_linear,
+        "sklearn_linear": sklearn_linear,
         "polynomial_ridge": polynomial,
         "random_forest": random_forest,
     }
@@ -604,6 +802,12 @@ def run_baseline_training(config: BaselineRunConfig | None = None) -> BaselineRu
     sample_case_df = _choose_sample_case(test_df, config.sample_case)
     sample_predictions = _sample_case_predictions(models, sample_case_df)
     interpolation_sample = _interpolation_sample_prediction(interpolator, config)
+    linear_coefficients = linear_coefficient_table(sklearn_linear, X_train)
+    feature_relevance = permutation_feature_relevance(
+        {"interpolator": interpolator, "sklearn_linear": sklearn_linear},
+        test_df,
+        config,
+    )
 
     result = BaselineRunResult(
         output_dir=config.output_dir,
@@ -611,10 +815,12 @@ def run_baseline_training(config: BaselineRunConfig | None = None) -> BaselineRu
         target_metrics=pd.concat(target_tables, ignore_index=True),
         case_metrics=pd.concat(case_tables, ignore_index=True),
         search_results=pd.concat(
-            [keras_search, polynomial_search, forest_search],
+            [keras_search, sklearn_linear_search, polynomial_search, forest_search],
             ignore_index=True,
             sort=False,
         ),
+        linear_coefficients=linear_coefficients,
+        feature_relevance=feature_relevance,
         sample_case_predictions=sample_predictions,
         interpolation_sample=interpolation_sample,
     )

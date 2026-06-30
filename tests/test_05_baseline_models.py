@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from cp_surrogate.data import FEATURE_COLUMNS, TARGET_COLUMNS
-from cp_surrogate.models import LinearCpInterpolator
+from cp_surrogate.models import LinearCpInterpolator, make_sklearn_linear_regression_pipeline
 
 
 def _linear_targets(reynolds: float, flap_deg: float, alpha_deg: float, x_percent: float):
@@ -69,3 +69,31 @@ def test_linear_interpolator_predict_accepts_project_feature_order() -> None:
     prediction = interpolator.predict(X)
 
     assert prediction.shape == (1, len(TARGET_COLUMNS))
+
+
+def test_sklearn_linear_pipeline_fits_multioutput_linear_mapping() -> None:
+    X = np.array(
+        [
+            [300_000.0, -2.0, 0.0, 0.0],
+            [400_000.0, 0.0, 3.0, 25.0],
+            [500_000.0, 2.0, 6.0, 50.0],
+            [600_000.0, 4.0, 9.0, 75.0],
+            [700_000.0, 6.0, 12.0, 100.0],
+        ],
+        dtype=float,
+    )
+    weights = np.array(
+        [
+            [1e-6, 0.2, -0.1, 0.01],
+            [-2e-6, 0.3, 0.4, -0.02],
+            [1.5e-6, -0.1, 0.2, 0.03],
+            [0.5e-6, 0.0, -0.3, 0.04],
+        ],
+        dtype=float,
+    )
+    y = X @ weights.T + np.array([0.1, -0.2, 0.3, -0.4])
+
+    model = make_sklearn_linear_regression_pipeline(alpha=0.0, normalize=True)
+    model.fit(X, y)
+
+    np.testing.assert_allclose(model.predict(X), y, atol=1e-8)
