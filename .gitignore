@@ -22,6 +22,9 @@ data/processed/*
 !data/processed/.gitkeep
 reports/figures/*
 !reports/figures/.gitkeep
+!reports/figures/dnn_tuning/
+reports/figures/dnn_tuning/*
+!reports/figures/dnn_tuning/tuning_*.png
 reports/models/*
 !reports/models/.
 3 - DNN.pdf

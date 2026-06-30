@@ -345,6 +345,61 @@ Suggested parameters:
 - Weight decay: `0`, `1e-5`, `1e-4`
 - Activation: ReLU, GELU, Tanh
 
+Recommended project workflow:
+
+- Use a reduced one-factor-at-a-time search instead of a full grid search.
+- Keep the PyTorch baseline fixed at `hidden_sizes=(128, 128, 64)`, `learning_rate=1e-3`, `batch_size=1024`, and `weight_decay=1e-5`.
+- Vary only one factor at a time for layer count, hidden width, learning rate, batch size, and weight decay.
+- Keep activation fixed at ReLU for this reduced campaign.
+- Select candidates using validation metrics only. Reserve test RMSE for the final selected model.
+- Inspect both pointwise Cp metrics and case-level metrics, because the model is trained on single Cp rows but must also reproduce complete Cp curves for each `(Re, alpha, flap)` case.
+
+Implemented helper:
+
+```bash
+python scripts/tune_dnn.py --quick
+```
+
+For a fuller run, increase epochs and remove row sampling:
+
+```bash
+python scripts/tune_dnn.py \
+  --epochs 120 \
+  --patience 20
+```
+
+If `--max-train-rows` is omitted, the full training split is used. Tuning outputs are written under `reports/models/dnn_tuning/`:
+
+- `tuning_plan.csv`: planned one-factor runs.
+- `tuning_results.csv`: one row per trained model with hyperparameters, loss, validation RMSE/MAE/R2, case-level errors, epochs, and training time.
+- `tuning_history.csv`: epoch-wise training and validation loss/MAE for every run.
+- `tuning_target_metrics.csv`: per-target validation metrics.
+- `tuning_case_metrics.csv`: complete-case Cp-curve metrics.
+- `tuning_parameter_effects.csv`: influence summary for each tested hyperparameter.
+
+Comparison figures are written under `reports/figures/dnn_tuning/`:
+
+- `tuning_loss_comparison.png`: training and validation loss for each tested configuration. If `--evaluate-test` is used, final test loss is included too.
+- `tuning_percent_improvement.png`: percentage validation-loss improvement relative to the baseline.
+- `tuning_convergence.png`: validation loss and cumulative best improvement over the run sequence.
+- `tuning_training_time.png`: training time for each configuration.
+- `tuning_time_vs_improvement.png`: validation-loss improvement versus training time.
+- `tuning_loss_curves_by_run.png`: epoch-wise training and validation loss curves for all tuning runs.
+
+Use test-loss comparisons only as a diagnostic:
+
+```bash
+python scripts/tune_dnn.py --quick --evaluate-test
+```
+
+The normal report should still use validation metrics for tuning decisions and reserve final test RMSE for the selected model.
+
+Notebook:
+
+```text
+notebooks/02_2_hyperparameter_tuning.ipynb
+```
+
 For every run, record:
 
 - Hyperparameters
@@ -442,6 +497,7 @@ The final project should be runnable without opening notebooks:
 ```bash
 python scripts/build_dataset.py
 python scripts/train_baselines.py
+python scripts/tune_dnn.py --quick
 python scripts/train_dnn.py
 python scripts/evaluate_model.py
 python scripts/predict_case.py --reynolds 500000 --alpha 5 --flap 0
