@@ -120,6 +120,7 @@ class BaselineRunResult:
     sample_case_predictions: pd.DataFrame
     interpolation_sample: pd.DataFrame
     artifact_paths: dict[str, Path] = field(default_factory=dict)
+    models: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 def load_pressure_dataframe(data_path: Path = DEFAULT_DATA_PATH) -> pd.DataFrame:
@@ -823,6 +824,7 @@ def run_baseline_training(config: BaselineRunConfig | None = None) -> BaselineRu
         feature_relevance=feature_relevance,
         sample_case_predictions=sample_predictions,
         interpolation_sample=interpolation_sample,
+        models=models,
     )
     _save_outputs(result, models, save_models=config.save_models)
     return result
