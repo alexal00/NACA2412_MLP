@@ -63,6 +63,7 @@ class DNNRunConfig:
     min_delta: float = 1e-5
     max_train_rows: int | None = None
     max_eval_rows: int | None = None
+    evaluate_test: bool = True
     save_model: bool = True
     device: str = "auto"
     num_workers: int = 0
@@ -100,6 +101,7 @@ class DNNRunResult:
     architecture: pd.DataFrame
     test_predictions: pd.DataFrame
     sample_case_predictions: pd.DataFrame
+    training_seconds: float = 0.0
     artifact_paths: dict[str, Path] = field(default_factory=dict)
     model: Any = field(default=None, repr=False)
     feature_scaler: Any = field(default=None, repr=False)
@@ -217,9 +219,12 @@ def _evaluate_split(
     y_true = eval_frame[TARGET_COLUMNS].to_numpy(dtype=float)
     y_pred_scaled = _predict_scaled(model, X_scaled, batch_size=batch_size, device=device)
     y_pred = target_scaler.inverse_transform(y_pred_scaled)
+    y_true_scaled = target_scaler.transform(eval_frame[TARGET_COLUMNS])
+    scaled_mse_loss = float(np.mean(np.square(y_true_scaled - y_pred_scaled)))
 
     metrics = regression_metrics(y_true, y_pred)
     summary = metrics[metrics["target"].eq("all_targets")].copy()
+    summary["scaled_mse_loss"] = scaled_mse_loss
     target_metrics = metrics[~metrics["target"].eq("all_targets")].copy()
     for table in (summary, target_metrics):
         table.insert(0, "split", split_name)
@@ -454,47 +459,69 @@ def _save_outputs(
         "target_metrics": output_dir / "dnn_target_metrics.csv",
         "case_metrics": output_dir / "dnn_case_metrics.csv",
         "architecture": output_dir / "dnn_architecture.csv",
-        "test_predictions": output_dir / "dnn_test_predictions.csv",
-        "sample_case_predictions": output_dir / "dnn_sample_case_predictions.csv",
-        "model": output_dir / "dnn_model.pt",
-        "scalers": output_dir / "dnn_scalers.joblib",
         "summary_json": output_dir / "dnn_summary.json",
         "architecture_plot": config.figures_dir / "dnn_architecture.png",
         "history_plot": config.figures_dir / "dnn_training_history.png",
-        "predicted_vs_true_plot": config.figures_dir / "dnn_predicted_vs_true.png",
-        "residuals_x_plot": config.figures_dir / "dnn_residuals_vs_x.png",
-        "residuals_predicted_plot": config.figures_dir / "dnn_residuals_vs_predicted.png",
-        "sample_case_plot": config.figures_dir / "dnn_sample_case_cp_curve.png",
-        "worst_cases_plot": config.figures_dir / "dnn_worst_case_rmse.png",
     }
+    if config.save_model:
+        artifact_paths.update(
+            {
+                "model": output_dir / "dnn_model.pt",
+                "scalers": output_dir / "dnn_scalers.joblib",
+            }
+        )
+    if not result.test_predictions.empty:
+        artifact_paths.update(
+            {
+                "test_predictions": output_dir / "dnn_test_predictions.csv",
+                "predicted_vs_true_plot": config.figures_dir / "dnn_predicted_vs_true.png",
+                "residuals_x_plot": config.figures_dir / "dnn_residuals_vs_x.png",
+                "residuals_predicted_plot": config.figures_dir / "dnn_residuals_vs_predicted.png",
+                "worst_cases_plot": config.figures_dir / "dnn_worst_case_rmse.png",
+            }
+        )
+    if not result.sample_case_predictions.empty:
+        artifact_paths.update(
+            {
+                "sample_case_predictions": output_dir / "dnn_sample_case_predictions.csv",
+                "sample_case_plot": config.figures_dir / "dnn_sample_case_cp_curve.png",
+            }
+        )
 
     result.history.to_csv(artifact_paths["history"], index=False)
     result.summary_metrics.to_csv(artifact_paths["summary_metrics"], index=False)
     result.target_metrics.to_csv(artifact_paths["target_metrics"], index=False)
     result.case_metrics.to_csv(artifact_paths["case_metrics"], index=False)
     result.architecture.to_csv(artifact_paths["architecture"], index=False)
-    result.test_predictions.to_csv(artifact_paths["test_predictions"], index=False)
-    result.sample_case_predictions.to_csv(artifact_paths["sample_case_predictions"], index=False)
+    if "test_predictions" in artifact_paths:
+        result.test_predictions.to_csv(artifact_paths["test_predictions"], index=False)
+    if "sample_case_predictions" in artifact_paths:
+        result.sample_case_predictions.to_csv(
+            artifact_paths["sample_case_predictions"],
+            index=False,
+        )
 
     _plot_architecture(result.architecture, artifact_paths["architecture_plot"])
     _plot_training_history(result.history, artifact_paths["history_plot"])
-    plot_predicted_vs_true(
-        result.test_predictions[TARGET_COLUMNS].to_numpy(dtype=float),
-        result.test_predictions[[f"{target}_pred" for target in TARGET_COLUMNS]].to_numpy(
-            dtype=float
-        ),
-        output_path=artifact_paths["predicted_vs_true_plot"],
-        target_names=TARGET_COLUMNS,
-    )
-    plt.close("all")
-    plot_residuals(result.test_predictions, output_path=artifact_paths["residuals_x_plot"])
-    plt.close("all")
-    _plot_residuals_vs_predicted(
-        result.test_predictions,
-        artifact_paths["residuals_predicted_plot"],
-    )
-    _plot_sample_case_cp(result.sample_case_predictions, artifact_paths["sample_case_plot"])
-    _plot_worst_cases(result.case_metrics, artifact_paths["worst_cases_plot"])
+    if "predicted_vs_true_plot" in artifact_paths:
+        plot_predicted_vs_true(
+            result.test_predictions[TARGET_COLUMNS].to_numpy(dtype=float),
+            result.test_predictions[[f"{target}_pred" for target in TARGET_COLUMNS]].to_numpy(
+                dtype=float
+            ),
+            output_path=artifact_paths["predicted_vs_true_plot"],
+            target_names=TARGET_COLUMNS,
+        )
+        plt.close("all")
+        plot_residuals(result.test_predictions, output_path=artifact_paths["residuals_x_plot"])
+        plt.close("all")
+        _plot_residuals_vs_predicted(
+            result.test_predictions,
+            artifact_paths["residuals_predicted_plot"],
+        )
+        _plot_worst_cases(result.case_metrics, artifact_paths["worst_cases_plot"])
+    if "sample_case_plot" in artifact_paths:
+        _plot_sample_case_cp(result.sample_case_predictions, artifact_paths["sample_case_plot"])
 
     if config.save_model:
         torch.save(
@@ -607,7 +634,9 @@ def run_dnn_training(config: DNNRunConfig | None = None) -> DNNRunResult:
     )
     training_seconds = time.perf_counter() - start
 
-    split_frames = {"train": train_df, "validation": val_df, "test": test_df}
+    split_frames = {"train": train_df, "validation": val_df}
+    if config.evaluate_test:
+        split_frames["test"] = test_df
     summary_tables = []
     target_tables = []
     case_tables = []
@@ -629,18 +658,21 @@ def run_dnn_training(config: DNNRunConfig | None = None) -> DNNRunResult:
         case_tables.append(case_metrics)
         prediction_tables[split_name] = predictions
 
-    sample_case_df = _choose_sample_case(test_df, config.sample_case)
-    _, _, _, sample_case_predictions = _evaluate_split(
-        model,
-        "sample_case",
-        sample_case_df,
-        feature_scaler=feature_scaler,
-        target_scaler=target_scaler,
-        batch_size=config.batch_size,
-        device=device,
-        max_rows=None,
-        random_state=config.random_state + 200,
-    )
+    test_predictions = prediction_tables.get("test", pd.DataFrame())
+    sample_case_predictions = pd.DataFrame()
+    if config.evaluate_test:
+        sample_case_df = _choose_sample_case(test_df, config.sample_case)
+        _, _, _, sample_case_predictions = _evaluate_split(
+            model,
+            "sample_case",
+            sample_case_df,
+            feature_scaler=feature_scaler,
+            target_scaler=target_scaler,
+            batch_size=config.batch_size,
+            device=device,
+            max_rows=None,
+            random_state=config.random_state + 200,
+        )
 
     architecture = pd.DataFrame(architecture_table(model))
     result = DNNRunResult(
@@ -650,8 +682,9 @@ def run_dnn_training(config: DNNRunConfig | None = None) -> DNNRunResult:
         target_metrics=pd.concat(target_tables, ignore_index=True),
         case_metrics=pd.concat(case_tables, ignore_index=True),
         architecture=architecture,
-        test_predictions=prediction_tables["test"],
+        test_predictions=test_predictions,
         sample_case_predictions=sample_case_predictions,
+        training_seconds=training_seconds,
         model=model,
         feature_scaler=feature_scaler,
         target_scaler=target_scaler,
@@ -685,6 +718,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-train-rows", type=int, default=None)
     parser.add_argument("--max-eval-rows", type=int, default=None)
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--skip-test-eval",
+        action="store_true",
+        help="Only evaluate train/validation splits. Useful for hyperparameter tuning.",
+    )
     parser.add_argument("--no-save-model", action="store_true")
     return parser.parse_args()
 
@@ -715,6 +753,8 @@ def main() -> None:
         config.max_eval_rows = args.max_eval_rows
     if args.device is not None:
         config.device = args.device
+    if args.skip_test_eval:
+        config.evaluate_test = False
     config.save_model = not args.no_save_model
 
     result = run_dnn_training(config)
